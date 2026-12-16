@@ -1,0 +1,118 @@
+"C4: Detect altered DNS settings, email the admin, fix the setting, and resolve the ticket"
+
+import csv
+import smtplib
+import time
+import requests
+from email.message import EmailMessage
+from netmiko import ConnectHandler
+from c2_device_availavility import ping, get_leases
+
+CSV_FILE = "network_devices.csv"
+SKIP = ["SMTP", "ROUTER1"]
+EXPECTED_DNS = "10.10.10.10"
+GOOD_DNS = ["10.10.10.10", "10.10.10.20"]
+
+API_URL = "http://helpdesk.d522.wgu.internal:5000/api/tickets"
+TOKEN = "vGkbXkGLqQSo7YLflp9DutuG8st4xdPPF7wnTcwB0FE"
+HEADERS = {"Authorization": "Bearer " + TOKEN}
+
+BODY = """Dear Network Administrator,
+
+This is an automated alert that the DNS configuration for the following device has been altered from the expected settings:
+
+Device Name: {}
+IP Address: {}
+Detected DNS Setting: {}
+Expected DNS Setting: {}
+Time Detected: {}
+
+The system will attempt to automatically correct this configuration.
+
+Best regards,
+Network Monitoring System
+"""
+
+def get_nameserver(ip, username, password):
+    device = ConnectHandler(device_type="linux", host=ip,
+                            username=username, password=password)
+    output = device.send_command("grep ^nameserver /etc/resolv.conf")
+    device.disconnect()
+    return output.replace("nameserver", "").strip()
+
+def send_dns_email(name, ip, current):
+    msg = EmailMessage()
+    msg["Subject"] = "DNS Configuration Alert: " + name + " (" + ip + ")"
+    msg["From"] = "monitor@d522.wgu.internal"
+    msg["To"] = "netadmin@d522.wgu.internal"
+    msg.set_content(BODY.format(name, ip, current, EXPECTED_DNS, time.ctime()))
+
+    server = smtplib.SMTP("smtp.d522.wgu.internal", 1025)
+    server.send_message(msg)
+    server.quit()
+
+def create_dns_ticket(name, ip, current):
+    ticket = {
+        "title": "DNS Setting Altered: " + name,
+        "description": "Issue type: DNS setting altered. " + name + " (" + ip + ") was using " + current + " instead of " + EXPECTED_DNS + ".",
+        "priority": "high",
+        "status": "open",
+        "assigned_to": "IT Support",
+        "requester_email": "monitor@d522.wgu.internal"
+    }
+    response = requests.post(API_URL, headers=HEADERS, json=ticket)
+    print(" Ticket opened:", response.status_code)
+    return response.json()["id"]
+
+def fix_dns(ip, username, password, current):
+    device = ConnectHandler(device_type="linux", host=ip,
+                            username=username, password=password)
+    sudo = "echo " + password + " | sudo -S "
+    device.send_command(sudo + "cp /etc/resolv.conf /etc/resolv.conf.bak")
+    device.send_command(sudo + "sed -i 's/" + current + "/" + EXPECTED_DNS + "/' /etc/resolv.conf")
+    device.disconnect()
+
+def resolve_ticket(ticket_id, name):
+    update = {
+        "status": "resolved",
+        "description": "DNS setting on " + name + " corrected to " + EXPECTED_DNS + " automatically on " + time.ctime() + "."
+    }
+    response = requests.patch(API_URL + "/" + str(ticket_id), headers=HEADERS, json=update)
+    print(" Ticket", ticket_id, "updated:", response.status_code, response.json())
+
+if __name__ == "__main__":
+    leases = get_leases()
+    file = open(CSV_FILE)
+    reader = csv.DictReader(file)
+
+    for row in reader:
+        name = row["Device Name"]
+        ip = row["Device Address"]
+        user = row["Username"]
+        pw = row["Password"]
+
+        if ip == "None" or name in SKIP:
+            continue
+        if ip == "DHCP":
+            ip = leases.get(name.lower(), "not found")
+        if not ping(ip):
+            continue
+
+        current = get_nameserver(ip, user, pw)
+        if current in GOOD_DNS:
+            print(name, ip, "DNS OK", current)
+            continue
+
+        print(name, ip, "DNS ALTERED:", current)
+        send_dns_email(name, ip, current)
+        print(" Alert email sent")
+        ticket_id = create_dns_ticket(name, ip, current)
+
+        fix_dns(ip, user, pw, current)
+        after = get_nameserver(ip, user, pw)
+        print(" Corrected DNS now:", after)
+
+        if after == EXPECTED_DNS:
+            resolve_ticket(ticket_id, name)
+
+    file.close()
